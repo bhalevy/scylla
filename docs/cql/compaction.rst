@@ -179,11 +179,17 @@ The following options only apply to IncrementalCompactionStrategy:
    memory is ``available memory per shard * 0.25 * unspooled_dirty_soft_limit``, which is the amount of dirty memory the memtables
    are expected to use before flushing starts. A table that uses tablets has one memtable per tablet replica, and the number of
    replicas per shard varies between ``tablets_per_shard_goal`` and twice as much, so it is divided by ``tablets_per_shard_goal *
-   1.5``.
+   1.5``. A table that uses vnodes has a single memtable per shard, covering the shard's whole token range, so it is divided by
+   the number of tables on the shard that share its memtable memory. The tables of the ``system`` and ``system_schema`` keyspaces
+   flush from a memtable memory of their own, derived from a dirty memory threshold of 10 MiB per shard, so they are not counted
+   against the user tables, and their own default is derived from that smaller memory. Other internal tables, such as those of
+   the ``system_distributed`` keyspace, share the memtable memory of the user tables, and are counted with them.
 
    For example, on a shard with 8 GiB of available memory and the default ``unspooled_dirty_soft_limit`` of 0.6, the memtable
    memory is 1.2 GiB. With the default ``tablets_per_shard_goal`` of 100, a table that uses tablets expects a memtable of about
-   8 MiB, so ``min_sstable_size`` defaults to about 4 MiB.
+   8 MiB, so ``min_sstable_size`` defaults to about 4 MiB. With 30 tables that use vnodes sharing that memory, each expects a
+   memtable of about 41 MiB, so ``min_sstable_size`` defaults to about 20 MiB. It reaches the maximum of 50 MiB with up to 12
+   such tables.
 
    If the expected memtable size cannot be determined, the default is 52,428,800 bytes.
 

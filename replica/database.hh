@@ -501,10 +501,12 @@ public:
         db::data_listeners* data_listeners = nullptr;
         uint32_t tombstone_warn_threshold{0};
         unsigned x_log2_compaction_groups{0};
-        // The goal for the number of tablet replicas per shard, used for estimating
-        // how many memtables share the shard's memtable memory.
+        // The goal for the number of tablet replicas per shard, and the number of
+        // tables on this shard that flush from the given memtable memory. Both are
+        // used for estimating how many memtables share the table's memtable memory.
         // See table::expected_memtable_size().
         utils::updateable_value<unsigned> tablets_per_shard_goal{0};
+        std::function<size_t(const replica::dirty_memory_manager&)> table_count;
         utils::updateable_value<bool> enable_compacting_data_for_streaming_and_repair;
         utils::updateable_value<bool> enable_tombstone_gc_for_streaming_and_repair;
         db::guardrail_config guardrail_config;
@@ -1349,8 +1351,8 @@ public:
     }
 
     // An estimate of the size a memtable of this table reaches before it is flushed,
-    // i.e. the shard's memtable memory divided by the number of memtables sharing it.
-    // Zero if it cannot be estimated.
+    // i.e. the memtable memory the table flushes from, divided by the number of
+    // memtables sharing it. Zero if it cannot be estimated.
     uint64_t expected_memtable_size() const;
 
     const config& get_config() const {
