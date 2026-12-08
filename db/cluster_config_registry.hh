@@ -109,8 +109,18 @@ struct text_set {
     std::span<const std::string_view> values;
 };
 
-// The constraint an option declares on its value, if any, of the kind that matches its type.
-using value_range = std::variant<std::monostate, integer_range, floating_point_range, text_set>;
+// A constraint on an option's value that none of the kinds above can express, such as "0, or
+// at least an hour". `accepts` is given a value of the option's type, already parsed, and
+// must be usable in a constant expression, so that the build can check the option's default
+// against it. `expected` describes the accepted values for the error message, phrased to
+// follow "expected ".
+struct value_validator {
+    bool (*accepts)(const config_value&);
+    std::string_view expected;
+};
+
+// The constraint an option declares on its value, if any, of a kind that matches its type.
+using value_range = std::variant<std::monostate, integer_range, floating_point_range, text_set, value_validator>;
 
 struct option {
     std::string_view name;
@@ -120,18 +130,11 @@ struct option {
     // defines the option's type. Read it through the to_* converters, not directly.
     // For a db_config option it only declares the type.
     config_value default_value;
-    // Optional per-option custom parser.
-    // When defined, it is used instead of the type-specific parser and validator.
-    // The parser must return the declared type.
-    //
-    // If set, the custom_excpected_description will be used in validation errors.
-    config_value (*custom_parser)(std::string_view) = nullptr;
-    std::string_view custom_expected_description = "";
     option_kind kind = option_kind::native;
     // When set, validate_value() rejects a value outside this range. An integer option
     // declares an integer_range, a floating-point option a floating_point_range and a text
-    // option a text_set; a boolean option cannot have one. The default must be a value the
-    // range accepts. A db_config option bound to an
+    // option a text_set; an option of any type may instead declare a value_validator. The
+    // default must be a value the range accepts. A db_config option bound to an
     // integral db::config entry narrower than int64_t must declare one that fits the entry's type.
     //
     // A floating-point option rejects NaN whether or not it declares a range, and accepts an
@@ -147,6 +150,9 @@ struct option {
     }
     constexpr const text_set* valid_text_set() const {
         return std::get_if<text_set>(&valid_range);
+    }
+    constexpr const value_validator* validator() const {
+        return std::get_if<value_validator>(&valid_range);
     }
 
     constexpr value_type type() const {

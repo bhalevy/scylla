@@ -249,7 +249,7 @@ An `integer` or `floating_point` option may also declare a `valid_range` of the 
 
 A `text` option may declare a `text_set`, the list of values it accepts, compared exactly: the way to register an option that selects one of several named alternatives. The error names the accepted values.
 
-For an option whose value cannot be expressed as a registry type, the option may instead declare a per-option parser and validator.
+For a constraint none of these can express, such as "0, or at least an hour" (`auto_scrub_period_seconds`), an option of any type may declare a `value_validator` as its `valid_range`: a function that is given the value in the option's type, after the validation of that type passed, and says whether it is acceptable, together with a description of the accepted values for the error message. The function must be `constexpr`, because the build checks every option's default against its `valid_range`, whichever kind it is. Prefer a range or a `text_set` where one fits: they can be inspected (the `db_config` bridge reads an `integer_range` to check that it fits the entry's type), while a validator can only be called. For the same reason a `db_config` option bound to an integral entry narrower than `int64_t` must declare an `integer_range`, not a validator. A stored value that a validator rejects, which only a row written out of band can hold, is read as the option's default with a warning, like one that does not parse.
 
 ### Storage Model
 

@@ -328,6 +328,17 @@ namespace {
 
 constexpr std::string_view test_modes[] = {"none", "fast", "small"};
 
+// Accepts 0 or an even number: not one interval, so not an integer_range.
+constexpr bool is_zero_or_even(const db::cluster_config_registry::config_value& value) {
+    const auto* v = std::get_if<int64_t>(&value);
+    return v && *v % 2 == 0;
+}
+
+constexpr bool is_lower_case(const db::cluster_config_registry::config_value& value) {
+    const auto* v = std::get_if<std::string_view>(&value);
+    return v && std::ranges::none_of(*v, [] (char c) { return c >= 'A' && c <= 'Z'; });
+}
+
 }
 
 // A text option may list the values it accepts. The match is exact, the generic checks of a
@@ -363,6 +374,78 @@ SEASTAR_TEST_CASE(test_cluster_config_registry_text_set) {
             exceptions::invalid_request_exception, [] (const exceptions::invalid_request_exception& ex) {
             return std::string_view(ex.what()).find("expected one of 'none', 'fast', 'small', got 'slow'") != std::string_view::npos;
         });
+    });
+}
+
+// An option of any type may declare a validator, for a constraint the other kinds of
+// valid_range cannot express. It runs on a value that already passed the validation of its
+// type, so it never sees one that does not parse, and its failure names what was expected.
+SEASTAR_TEST_CASE(test_cluster_config_registry_value_validator) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        namespace registry = db::cluster_config_registry;
+        registry::add_test_only_option_on_all_shards(e.get_feature_service(), registry::option{
+            .name = "test_even",
+            .scopes = registry::scope_set::of<registry::scope::cluster>(),
+            .default_value = int64_t(0),
+            .valid_range = registry::value_validator{is_zero_or_even, "an even integer"},
+        }).get();
+        registry::add_test_only_option_on_all_shards(e.get_feature_service(), registry::option{
+            .name = "test_lower_case",
+            .scopes = registry::scope_set::of<registry::scope::cluster>(),
+            .default_value = std::string_view("abc"),
+            .valid_range = registry::value_validator{is_lower_case, "lower-case text"},
+        }).get();
+        auto clear_test_options = seastar::defer([] noexcept {
+            db::cluster_config_registry::clear_test_only_options_on_all_shards().get();
+        });
+
+        const auto* even = registry::find("test_even");
+        BOOST_REQUIRE(even != nullptr);
+        for (const auto& ok : {"0", "2", "-4"}) {
+            BOOST_REQUIRE(!registry::validate_value(*even, ok));
+        }
+        auto error = registry::validate_value(*even, "3");
+        BOOST_REQUIRE(error);
+        BOOST_REQUIRE_EQUAL(std::string_view(*error), "expected an even integer, got '3'");
+        // A value that is not an integer is refused as such, before the validator is asked.
+        error = registry::validate_value(*even, "abc");
+        BOOST_REQUIRE(error);
+        BOOST_REQUIRE(std::string_view(*error).find("expected 64-bit integer") != std::string_view::npos);
+
+        const auto* lower = registry::find("test_lower_case");
+        BOOST_REQUIRE(lower != nullptr);
+        BOOST_REQUIRE(!registry::validate_value(*lower, "abc"));
+        BOOST_REQUIRE(registry::validate_value(*lower, "Abc"));
+
+        BOOST_REQUIRE_NO_THROW(e.execute_cql("ALTER CLUSTER WITH test_even = 2").get());
+        BOOST_REQUIRE_THROW(
+            e.execute_cql("ALTER CLUSTER WITH test_even = 3").get(),
+            exceptions::invalid_request_exception);
+    });
+}
+
+// auto_scrub_period_seconds declares a validator: 0 disables automatic scrub, and any other
+// period must be at least an hour and fit the consumer's uint32_t.
+SEASTAR_TEST_CASE(test_cluster_config_registry_validates_auto_scrub_period) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        namespace registry = db::cluster_config_registry;
+        const auto* period = registry::find(registry::option_name::auto_scrub_period_seconds);
+        BOOST_REQUIRE(period != nullptr);
+        for (const auto& ok : {"0", "3600", "86400", "4294967295"}) {
+            BOOST_REQUIRE(!registry::validate_value(*period, ok));
+        }
+        for (const auto& bad : {"-1", "1", "3599", "4294967296", "1.5", "abc", ""}) {
+            BOOST_REQUIRE(registry::validate_value(*period, bad));
+        }
+        auto error = registry::validate_value(*period, "3599");
+        BOOST_REQUIRE_EQUAL(std::string_view(*error), "expected 0 or an integer from 3600 to 4294967295, got '3599'");
+
+        // A stored value the validator rejects, which only a row written out of band can
+        // hold, reads as the default, like one that does not parse: the consumer relies on
+        // the bounds.
+        BOOST_REQUIRE_EQUAL(registry::to_integer(*period, seastar::sstring("86400")), 86400);
+        BOOST_REQUIRE_EQUAL(registry::to_integer(*period, seastar::sstring("5")), 0);
+        BOOST_REQUIRE_EQUAL(registry::to_integer(*period, seastar::sstring("4294967296")), 0);
     });
 }
 

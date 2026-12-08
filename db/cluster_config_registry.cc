@@ -62,9 +62,16 @@ constexpr bool is_single_domain(scope_set scopes) {
     return !(scopes.intersects(table_only_scopes) && scopes.intersects(node_only_scopes));
 }
 
-// Defined below, with the other parsers and validators.
-// Declared here so that the options below may take their address.
-config_value parse_auto_scrub_period_seconds(std::string_view value);
+// What auto_scrub_period_seconds accepts: 0, which disables automatic scrub, or a period of at
+// least an hour that fits the uint32_t the consumer holds it in. A value plus an interval is
+// not the one interval an integer_range holds, hence a value_validator.
+constexpr bool is_auto_scrub_period_seconds(const config_value& value) {
+    constexpr int64_t min_auto_scrub_period_seconds = 3600;
+    constexpr int64_t max_auto_scrub_period_seconds = std::numeric_limits<uint32_t>::max();
+
+    const auto* period = std::get_if<int64_t>(&value);
+    return period && (*period == 0 || (*period >= min_auto_scrub_period_seconds && *period <= max_auto_scrub_period_seconds));
+}
 
 // The tablet repair scheduler reads auto_repair_enabled and auto_repair_threshold_in_seconds on demand.
 // When no scope stores an override it falls back to the deprecated yaml options
@@ -97,8 +104,7 @@ constexpr std::array registry_options = {
                 "many seconds ago will be scheduled for automatic scrub. Set to 0 to disable automatic scrub",
         .scopes = table_oriented_scopes,
         .default_value = int64_t(0),
-        .custom_parser = parse_auto_scrub_period_seconds,
-        .custom_expected_description = "0 or an integer from 3600 to 4294967295",
+        .valid_range = value_validator{is_auto_scrub_period_seconds, "0 or an integer from 3600 to 4294967295"},
     },
     // Migrated from the db::config option of the same name. The tablet load balancer reads
     // it on the group0 leader and applies it to the whole cluster, so only the CLUSTER scope
@@ -208,6 +214,11 @@ constexpr bool has_consistent_range(const option& opt) {
         [&] (const text_set& set) {
             const auto* def = std::get_if<std::string_view>(&opt.default_value);
             return def && std::ranges::contains(set.values, *def);
+        },
+        // A validator may be declared by an option of any type; it is handed the default in
+        // that type and says for itself whether it is a value it accepts.
+        [&] (const value_validator& validator) {
+            return validator.accepts && validator.accepts(opt.default_value);
         },
     }, opt.valid_range);
 }
@@ -326,23 +337,6 @@ std::optional<seastar::sstring> validate_boolean(std::string_view value) {
     return validate_with(parse_boolean, "'true' or 'false'", value);
 }
 
-// Not expressed as a valid_range: the option accepts 0, which disables it, or a period of at
-// least an hour, and a value plus an interval is not the one inclusive interval a range holds.
-config_value parse_auto_scrub_period_seconds(std::string_view value) {
-    constexpr int64_t min_auto_scrub_period_seconds = 3600;
-    constexpr int64_t max_auto_scrub_period_seconds = std::numeric_limits<uint32_t>::max();
-
-    auto parsed = parse_integer(value);
-    if (parsed != 0 && (parsed < min_auto_scrub_period_seconds || parsed > max_auto_scrub_period_seconds)) {
-        throw marshal_exception("expected 0 or an integer between 3600 and 4294967295");
-    }
-    return parsed;
-}
-
-static std::optional<seastar::sstring> validate_with_custom_parser(const option& opt, std::string_view value) {
-    return validate_with(opt.custom_parser, opt.custom_expected_description, value);
-}
-
 // Nothing above the registry bounds a text value (it is a map cell in a schema table), and it
 // is echoed by DESCRIBE, so cap it here.
 constexpr size_t max_text_value_length = 4096;
@@ -372,16 +366,36 @@ std::optional<seastar::sstring> validate_text(const option& opt, std::string_vie
     return std::nullopt;
 }
 
-template <typename T>
-static T custom_parse_as(const option& opt, std::string_view value) {
-    auto parsed = opt.custom_parser(value);
-    try {
-        return std::get<T>(parsed);
-    } catch (const std::bad_variant_access&) {
-        utils::on_internal_error(fmt::format(
-                   "cluster config '{}' has a custom parser returning a type other than the one it declares",
-                   opt.name));
+// The value in the option's type, for a value_validator. Called on a value that already
+// passed the validation of its type, so it parses.
+config_value parse_value(const option& opt, std::string_view value) {
+    switch (opt.type()) {
+    case value_type::text:
+        return value;
+    case value_type::integer:
+        return parse_integer(value);
+    case value_type::floating_point:
+        return parse_floating_point(value);
+    case value_type::boolean:
+        return parse_boolean(value);
     }
+
+    __builtin_unreachable();
+}
+
+std::optional<seastar::sstring> validate_type(const option& opt, std::string_view value) {
+    switch (opt.type()) {
+    case value_type::text:
+        return validate_text(opt, value);
+    case value_type::integer:
+        return validate_integer(opt, value);
+    case value_type::floating_point:
+        return validate_floating_point(opt, value);
+    case value_type::boolean:
+        return validate_boolean(value);
+    }
+
+    __builtin_unreachable();
 }
 
 // Shared implementation of the typed to_*() accessors: checks that the option was registered
@@ -402,10 +416,16 @@ T to_native(const option& opt, value_type expected_type, std::string_view type_n
         return std::get<T>(opt.default_value);
     }
     try {
-        if (opt.custom_parser) {
-            return custom_parse_as<T>(opt, *value);
+        const auto parsed = parse(*value);
+        // A validator typically guards a consumer that cannot cope with other values, so a
+        // stored value it rejects is treated like one that does not parse.
+        if (const auto* validator = opt.validator(); validator && !validator->accepts(config_value(parsed))) {
+            cluster_config_registry_logger.warn(
+                    "Ignoring invalid stored value '{}' for {} config '{}', using default: expected {}",
+                    *value, type_name, opt.name, validator->expected);
+            return std::get<T>(opt.default_value);
         }
-        return parse(*value);
+        return parsed;
     } catch (const marshal_exception& e) {
         cluster_config_registry_logger.warn(
                 "Ignoring unparsable stored value '{}' for {} config '{}', using default: {}",
@@ -465,22 +485,15 @@ bool is_supported(const option& opt, const gms::feature_service& features) {
 }
 
 std::optional<seastar::sstring> validate_value(const option& opt, std::string_view value) {
-    if (opt.custom_parser) {
-        return validate_with_custom_parser(opt, value);
+    if (auto error = validate_type(opt, value)) {
+        return error;
     }
-
-    switch (opt.type()) {
-    case value_type::text:
-        return validate_text(opt, value);
-    case value_type::integer:
-        return validate_integer(opt, value);
-    case value_type::floating_point:
-        return validate_floating_point(opt, value);
-    case value_type::boolean:
-        return validate_boolean(value);
+    if (const auto* validator = opt.validator()) {
+        if (!validator->accepts(parse_value(opt, value))) {
+            return fmt::format("expected {}, got '{}'", validator->expected, value);
+        }
     }
-
-    __builtin_unreachable();
+    return std::nullopt;
 }
 
 bool to_boolean(const option& opt, const std::optional<seastar::sstring>& value) {
@@ -515,13 +528,7 @@ seastar::sstring canonicalize_value(const option& opt, std::string_view value) {
     case value_type::boolean:
         // Only reached after validate_value() accepted the input, so the parse cannot fail.
         try {
-            bool parsed;
-            if (opt.custom_parser) {
-                parsed = custom_parse_as<bool>(opt, value);
-            } else {
-                parsed = parse_boolean(value);
-            }
-            return parsed ? "true" : "false";
+            return parse_boolean(value) ? "true" : "false";
         } catch (const marshal_exception& e) {
             utils::on_internal_error(fmt::format(
                     "canonicalize_value() called for boolean config '{}' with a value that did not pass validation: '{}': {}",
